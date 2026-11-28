@@ -555,4 +555,4 @@ initiallyqq
 
 ## 许可证
 
-待确认
+未声明（仓库内没有 LICENSE 文件）。
