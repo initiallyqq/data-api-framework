@@ -97,6 +97,47 @@ func partitionStore(t *testing.T, dir string, b *blocks) *replica.Store[item] {
 	return s
 }
 
+func TestOptionalBackup(t *testing.T) {
+	for _, partitioned := range []bool{false, true} {
+		dir := t.TempDir()
+		files := replica.Files{Path: filepath.Join(dir, "copy.db")}
+		var s *replica.Store[item]
+		var err error
+		if partitioned {
+			s, err = replica.OpenPartitioned[item](files, 1, &blocks{})
+		} else {
+			s, err = replica.Open[item](files, 1, itemLayout{})
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Migrate(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		for _, changed := range []bool{true, false} {
+			var result replica.SyncResult
+			if partitioned {
+				result, err = s.SynchronizePartitions(t.Context(), sample(), time.Now())
+			} else {
+				result, err = s.Synchronize(t.Context(), items("first"), time.Now())
+			}
+			if err != nil || result.Changed != changed || result.BackupError != nil || result.Rows == 0 {
+				t.Fatal(result, err)
+			}
+			if err := s.CheckBackup(t.Context(), mustState(t, s).Digest); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil || len(entries) != 1 || entries[0].Name() != "copy.db" {
+			t.Fatal(entries, err)
+		}
+	}
+}
+
 func TestPartitionResumeAndIncrementalPublish(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()

@@ -296,7 +296,7 @@ HTTP 端点的公共部分：参数的声明与检查、启动与关闭、健康
 | `OpenPartitioned` | 按 `PartitionLayout` 打开独立的分区副本 |
 | `Store.SynchronizePartitions` | 按完整清单暂存变化分区，一次发布并校验备份 |
 | `Store.Synchronize` | 用一次取回的行替换副本，并在需要时做备份 |
-| `Store.CheckBackup` | 备份是否与给定摘要一致 |
+| `Store.CheckBackup` | 配置备份时检查其摘要，单库模式直接返回成功 |
 | `Store.Close` | 关闭 |
 | `State` | 状态：`HasData`、`Digest`、`Rows`、`LastSourceSuccessAt`、`DataChangedAt` |
 | `SyncResult` | 一次同步的结果：`Changed`、`Rows`、`BackupError` |
@@ -321,7 +321,8 @@ HTTP 端点的公共部分：参数的声明与检查、启动与关闭、健康
 - 启动时先同步一次。副本里已有数据时，首次同步失败只打日志、继续用现有副本服务；副本为空时失败就退出。
 - 成功后等 `syncInterval`，失败后等 `syncRetryInterval`，再试下一次。
 - 全量模式用 `Layout.Replace` 整体替换，拒绝空数据和重复键。分区模式用 `PartitionLayout.ReplacePartition` 更新变化的分区。两种模式均在一个事务内发布。
-- 内容未变时更新上次成功时间并核对备份。分区副本优先在独立备份文件上用事务更新变化分区。首次备份或需要重建时写入临时文件，校验后再替换。
+- `replica.Files.BackupPath` 留空时，快照和分区同步都只维护主库。主库缺失时从上游重新同步。已存在的损坏文件仍会报错，需先确认原因。
+- 显式配置备份时，内容未变也会核对备份。分区副本优先在独立备份文件上用事务更新变化分区。首次备份或需要重建时写入临时文件，校验后再替换。
 
 日志行：
 
@@ -344,7 +345,7 @@ initial synchronization failed; serving existing SQLite state: <err>
 | --- | --- | --- |
 | `listenAddr` | 取 `Spec.DefaultListenAddr` | 监听地址 |
 | `databasePath` | 必填 | 副本文件 |
-| `backupPath` | 必填 | 备份文件，不能与 `databasePath` 相同 |
+| `backupPath` | 可选 | 省略或留空时只维护主库。启用时不能与 `databasePath` 相同 |
 | `adminTokenFile` | 必填 | 管理员 token 文件 |
 | `requestTimeout` | 30s | 一个查询的超时 |
 | `dolphinDBAddress` | 必填 | 上游地址 |
@@ -406,7 +407,7 @@ initial synchronization failed; serving existing SQLite state: <err>
 | `dataFreshness.status` | `unknown`、`fresh`、`stale` |
 
 - 副本 `Ping` 不过：`status` 为 `unhealthy`、`database.status` 为 `unavailable`、HTTP 503。
-- 副本或备份出错（例如备份与摘要不一致）：`status` 为 `degraded`、`database.status` 为 `degraded`，仍是 200。
+- 副本或已启用的备份出错时，`status` 和 `database.status` 为 `degraded`，仍是 200。
 - 从未成功同步过：`unhealthy`、503。
 - 数据年龄超过 `maxStaleness`：`unhealthy`、`dataFreshness.status` 为 `stale`、503。
 - 同步状态不是 `healthy` 而整体仍是 `healthy`：降为 `degraded`。

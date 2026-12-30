@@ -84,8 +84,8 @@ type onlineBackupConn interface {
 	NewBackup(string) (*sqlite.Backup, error)
 }
 
-// Files are where a copy lives: the SQLite file it is served from and the
-// last-good backup kept beside it.
+// Files identifies the serving SQLite file and an optional last-good copy.
+// An empty BackupPath disables backup creation and validation.
 type Files struct {
 	Path       string
 	BackupPath string
@@ -102,10 +102,17 @@ func Open[R any](files Files, version int, layout Layout[R]) (*Store[R], error) 
 
 func openStore[R any](files Files, version int, layout Layout[R], parts PartitionLayout[R]) (*Store[R], error) {
 	path, backupPath := files.Path, files.BackupPath
-	if path == "" || backupPath == "" || overlapsSQLite(path, backupPath) {
-		return nil, errors.New("distinct SQLite and backup paths are required")
+	if strings.TrimSpace(path) == "" {
+		return nil, errors.New("SQLite path is required")
 	}
-	for _, dir := range []string{filepath.Dir(path), filepath.Dir(backupPath)} {
+	dirs := []string{filepath.Dir(path)}
+	if backupPath != "" {
+		if strings.TrimSpace(backupPath) == "" || overlapsSQLite(path, backupPath) {
+			return nil, errors.New("distinct SQLite and backup paths are required")
+		}
+		dirs = append(dirs, filepath.Dir(backupPath))
+	}
+	for _, dir := range dirs {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return nil, fmt.Errorf("create SQLite directory: %w", err)
 		}
@@ -115,12 +122,14 @@ func openStore[R any](files Files, version int, layout Layout[R], parts Partitio
 	if err != nil {
 		return nil, err
 	}
-	backupPath, err = canonicalPath(backupPath)
-	if err != nil {
-		return nil, err
-	}
-	if overlapsSQLite(path, backupPath) {
-		return nil, errors.New("overlapping SQLite and backup paths")
+	if backupPath != "" {
+		backupPath, err = canonicalPath(backupPath)
+		if err != nil {
+			return nil, err
+		}
+		if overlapsSQLite(path, backupPath) {
+			return nil, errors.New("overlapping SQLite and backup paths")
+		}
 	}
 	db, err := sql.Open("sqlite", sqliteDSN(path, false))
 	if err != nil {
@@ -537,6 +546,9 @@ func (s *Store[R]) Synchronize(ctx context.Context, rows []R, sourceSuccessAt ti
 
 func (s *Store[R]) backedUp(ctx context.Context, digest string, changed bool, rows int) SyncResult {
 	result := SyncResult{Changed: changed, Rows: rows}
+	if s.backupPath == "" {
+		return result
+	}
 	if err := s.backupReady(s.backupPath); err != nil {
 		result.BackupError = err
 		return result
@@ -558,8 +570,11 @@ func (s *Store[R]) backedUp(ctx context.Context, digest string, changed bool, ro
 }
 
 // CheckBackup tells whether the last-good backup holds the copy whose digest
-// is digest, checked from its rows.
+// is digest, checked from its rows. It is a no-op when backups are disabled.
 func (s *Store[R]) CheckBackup(ctx context.Context, digest string) error {
+	if s.backupPath == "" {
+		return nil
+	}
 	matches, err := s.backupMatches(ctx, s.backupPath, digest)
 	if err != nil {
 		return fmt.Errorf("check SQLite last-good backup: %w", err)

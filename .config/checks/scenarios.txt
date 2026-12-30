@@ -12,6 +12,7 @@ github.com/initiallyqq/data-api-framework/test/replica/TestAFreshCopyHasNothingT
 github.com/initiallyqq/data-api-framework/test/replica/TestMigrateRefusesAFileItDidNotWrite
 github.com/initiallyqq/data-api-framework/test/replica/TestOneAdministratorSyncAtATime
 github.com/initiallyqq/data-api-framework/test/replica/TestOnlyAVisibleChangeMovesTheDataVersion
+github.com/initiallyqq/data-api-framework/test/replica/TestOptionalBackup
 github.com/initiallyqq/data-api-framework/test/replica/TestPartitionCorruptionAndIsolation
 github.com/initiallyqq/data-api-framework/test/replica/TestPartitionKeyContinuity
 github.com/initiallyqq/data-api-framework/test/replica/TestPartitionResumeAndIncrementalPublish

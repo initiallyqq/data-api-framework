@@ -57,13 +57,15 @@ func (c *Config) Validate(defaultListenAddr string) error {
 	if strings.TrimSpace(c.DatabasePath) == "" {
 		return errors.New("databasePath is required")
 	}
-	if strings.TrimSpace(c.BackupPath) == "" {
-		return errors.New("backupPath is required")
-	}
 	c.DatabasePath = filepath.Clean(c.DatabasePath)
-	c.BackupPath = filepath.Clean(c.BackupPath)
-	if c.DatabasePath == c.BackupPath {
-		return errors.New("databasePath and backupPath must differ")
+	if c.BackupPath != "" {
+		if strings.TrimSpace(c.BackupPath) == "" {
+			return errors.New("backupPath cannot be whitespace")
+		}
+		c.BackupPath = filepath.Clean(c.BackupPath)
+		if c.DatabasePath == c.BackupPath {
+			return errors.New("databasePath and backupPath must differ")
+		}
 	}
 	if strings.TrimSpace(c.AdminTokenFile) == "" {
 		return errors.New("adminTokenFile is required")

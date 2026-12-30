@@ -21,7 +21,6 @@ func TestLoadConfigFillsDefaultsAndRefusesWhatItCannotRunWith(t *testing.T) {
 	}
 	required := []string{
 		"databasePath: /var/lib/x/copy.db",
-		"backupPath: /var/lib/x/last-good.db",
 		"adminTokenFile: /run/secrets/x/admin-token",
 		"dolphinDBAddress: dolphindb.example:8848",
 		"dolphinDBCredentialsFile: /run/secrets/x/dolphindb.env",
@@ -31,7 +30,7 @@ func TestLoadConfigFillsDefaultsAndRefusesWhatItCannotRunWith(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if config.ListenAddr != ":8091" || config.RequestTimeout != 30*time.Second || config.SyncInterval != time.Hour ||
+	if config.BackupPath != "" || config.ListenAddr != ":8091" || config.RequestTimeout != 30*time.Second || config.SyncInterval != time.Hour ||
 		config.SyncRetryInterval != 5*time.Minute || config.MaxStaleness != 48*time.Hour {
 		t.Fatalf("defaults = %+v", config)
 	}
