@@ -25,6 +25,9 @@ type Spec[R any] struct {
 	DefaultListenAddr string
 	Open              func(replica.Files) (*replica.Store[R], error)
 	Fetch             func(context.Context, upstream.Source) ([]R, error)
+	// Partitions supplies a bounded source for OpenPartitioned. Set exactly
+	// one of Fetch or Partitions. The syncer owns the session.
+	Partitions func(context.Context, upstream.Source) (replica.PartitionSource[R], error)
 	// Register adds the service's query routes to server, answering from
 	// store.
 	Register func(server *Server, store *replica.Store[R])
@@ -121,11 +124,18 @@ func (s Spec[R]) start(config Config, store *replica.Store[R]) (*replica.Syncer[
 	}
 	syncer := &replica.Syncer[R]{
 		Name:          s.Name,
-		Fetch:         func(ctx context.Context) ([]R, error) { return s.Fetch(ctx, source) },
 		Store:         store,
 		Interval:      config.SyncInterval,
 		RetryInterval: config.SyncRetryInterval,
 		Monitor:       monitor,
+	}
+	if (s.Fetch == nil) == (s.Partitions == nil) || (s.Partitions != nil) != store.Partitioned() {
+		return nil, fmt.Errorf("exactly one source matching the store mode is required")
+	}
+	if s.Partitions != nil {
+		syncer.Partitions = func(ctx context.Context) (replica.PartitionSource[R], error) { return s.Partitions(ctx, source) }
+	} else {
+		syncer.Fetch = func(ctx context.Context) ([]R, error) { return s.Fetch(ctx, source) }
 	}
 	result, err := syncer.Sync(startup)
 	switch {

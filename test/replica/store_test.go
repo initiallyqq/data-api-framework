@@ -290,10 +290,11 @@ func TestOnlyAVisibleChangeMovesTheDataVersion(t *testing.T) {
 func TestADamagedCopyIsNeverTakenForValid(t *testing.T) {
 	ctx := context.Background()
 	for name, damage := range map[string]string{
-		"row rewritten": `UPDATE items SET value = 'x' WHERE name = 'n0'`,
-		"row deleted":   `DELETE FROM items WHERE name = 'n1'`,
-		"count wrong":   `UPDATE sync_state SET row_count = 5`,
-		"digest wiped":  `UPDATE sync_state SET state_digest = ''`,
+		"row rewritten":  `UPDATE items SET value = 'x' WHERE name = 'n0'`,
+		"row deleted":    `DELETE FROM items WHERE name = 'n1'`,
+		"count wrong":    `UPDATE sync_state SET row_count = 5`,
+		"digest wiped":   `UPDATE sync_state SET state_digest = ''`,
+		"schema changed": `UPDATE sync_state SET schema_version = 8`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()

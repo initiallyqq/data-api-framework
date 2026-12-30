@@ -94,14 +94,17 @@ func (m *Monitor) Snapshot() Snapshot {
 // Interval, every RetryInterval after a failure, and at once when an
 // administrator asks. The source is the copy's only writer.
 type Syncer[R any] struct {
-	Name          string // prefixes the log lines: the binary's name
-	Fetch         func(context.Context) ([]R, error)
+	Name  string // prefixes the log lines: the binary's name
+	Fetch func(context.Context) ([]R, error)
+	// Partitions opens one session per attempt instead of fetching a snapshot.
+	Partitions    func(context.Context) (PartitionSource[R], error)
 	Store         *Store[R]
 	Interval      time.Duration
 	RetryInterval time.Duration
 	Monitor       *Monitor
 
 	mu       sync.Mutex
+	running  sync.Mutex
 	requests chan struct{}
 	pending  bool
 	active   bool
@@ -110,22 +113,47 @@ type Syncer[R any] struct {
 // Sync runs one synchronization now: it reads upstream and replaces the
 // copy, recording the outcome in the Monitor.
 func (s *Syncer[R]) Sync(ctx context.Context) (SyncResult, error) {
+	if !s.running.TryLock() {
+		return SyncResult{}, ErrSyncInProgress
+	}
+	defer s.running.Unlock()
 	at := time.Now().UTC()
 	s.Monitor.Begin(at)
-	rows, err := s.Fetch(ctx)
+	result, err := s.copySource(ctx, at)
 	if err != nil {
-		err = fmt.Errorf("read DolphinDB: %w", err)
-		s.Monitor.Failure(err)
-		return SyncResult{}, err
-	}
-	result, err := s.Store.Synchronize(ctx, rows, at)
-	if err != nil {
-		err = fmt.Errorf("store the copy: %w", err)
 		s.Monitor.Failure(err)
 		return SyncResult{}, err
 	}
 	s.Monitor.Success(at)
 	s.Monitor.SetStorageError(result.BackupError)
+	return result, nil
+}
+
+func (s *Syncer[R]) copySource(ctx context.Context, at time.Time) (SyncResult, error) {
+	if (s.Partitions == nil) == (s.Fetch == nil) || (s.Store.parts != nil) != (s.Partitions != nil) {
+		return SyncResult{}, errors.New("exactly one source matching the store mode is required")
+	}
+	if s.Partitions != nil {
+		src, err := s.Partitions(ctx)
+		if err != nil {
+			return SyncResult{}, fmt.Errorf("open partition source: %w", err)
+		}
+		if src == nil {
+			return SyncResult{}, errors.New("nil partition source")
+		}
+		defer func() { _ = src.Close() }()
+		return s.Store.SynchronizePartitions(ctx, src, at)
+	}
+	rows, err := s.Fetch(ctx)
+	if err != nil {
+		err = fmt.Errorf("read DolphinDB: %w", err)
+		return SyncResult{}, err
+	}
+	result, err := s.Store.Synchronize(ctx, rows, at)
+	if err != nil {
+		err = fmt.Errorf("store the copy: %w", err)
+		return SyncResult{}, err
+	}
 	return result, nil
 }
 

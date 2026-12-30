@@ -17,6 +17,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"modernc.org/sqlite"
@@ -46,16 +47,20 @@ type Layout[R any] interface {
 }
 
 // Store is a service's local copy of its source tables: one SQLite file, and
-// a last-good backup of it beside. Each synchronization replaces the copy
-// whole, in one transaction, and only when its content changed; the digest
+// a last-good backup of it beside. Each synchronization publishes the copy
+// in one transaction, and only when its content changed; the digest
 // of the content, kept with it, is recomputed from the stored rows at start,
 // on every backup and on every backup check, so a damaged copy is never
 // served or backed up as valid.
 type Store[R any] struct {
 	db         *sql.DB
+	readers    *sql.DB
 	backupPath string
 	version    int
 	layout     Layout[R]
+	path       string
+	parts      PartitionLayout[R]
+	writer     sync.Mutex
 }
 
 // State is what sync_state records about the copy.
@@ -89,11 +94,33 @@ type Files struct {
 // Open opens the copy in files, laid out by layout; version is the layout's
 // schema version, which sync_state records.
 func Open[R any](files Files, version int, layout Layout[R]) (*Store[R], error) {
+	if layout == nil {
+		return nil, errors.New("a snapshot layout is required")
+	}
+	return openStore(files, version, layout, nil)
+}
+
+func openStore[R any](files Files, version int, layout Layout[R], parts PartitionLayout[R]) (*Store[R], error) {
 	path, backupPath := files.Path, files.BackupPath
+	if path == "" || backupPath == "" || overlapsSQLite(path, backupPath) {
+		return nil, errors.New("distinct SQLite and backup paths are required")
+	}
 	for _, dir := range []string{filepath.Dir(path), filepath.Dir(backupPath)} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return nil, fmt.Errorf("create SQLite directory: %w", err)
 		}
+	}
+	// Resolve parent aliases even when neither database exists yet.
+	path, err := canonicalPath(path)
+	if err != nil {
+		return nil, err
+	}
+	backupPath, err = canonicalPath(backupPath)
+	if err != nil {
+		return nil, err
+	}
+	if overlapsSQLite(path, backupPath) {
+		return nil, errors.New("overlapping SQLite and backup paths")
 	}
 	db, err := sql.Open("sqlite", sqliteDSN(path, false))
 	if err != nil {
@@ -110,10 +137,65 @@ func Open[R any](files Files, version int, layout Layout[R]) (*Store[R], error) 
 		_ = db.Close()
 		return nil, fmt.Errorf("protect SQLite database: %w", err)
 	}
-	return &Store[R]{db: db, backupPath: backupPath, version: version, layout: layout}, nil
+	// TxOptions.ReadOnly alone only changes the driver's BEGIN mode. Use
+	// SQLite's read-only open flag, keeping WAL visibility for live reads.
+	readers, err := sql.Open("sqlite", sqliteURI(path)+"?mode=ro&_pragma=busy_timeout(5000)&_pragma=query_only(ON)")
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	readers.SetMaxOpenConns(8)
+	return &Store[R]{db: db, readers: readers, path: path, backupPath: backupPath, version: version, layout: layout, parts: parts}, nil
 }
 
-func sqliteDSN(path string, readOnly bool) string {
+func canonicalPath(path string) (string, error) {
+	dir, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		return "", err
+	}
+	p, err := filepath.Abs(filepath.Join(dir, filepath.Base(path)))
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Lstat(p)
+	if errors.Is(err, os.ErrNotExist) {
+		return p, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", errors.New("SQLite files must be regular files")
+	}
+	return p, nil
+}
+
+var sidecars = []string{"-wal", "-shm", "-journal"}
+
+func overlapsSQLite(a, b string) bool {
+	if sameFile(a, b) {
+		return true
+	}
+	for _, suffix := range sidecars {
+		if sameFile(a+suffix, b) || sameFile(b+suffix, a) {
+			return true
+		}
+	}
+	return false
+}
+
+func sameFile(a, b string) bool {
+	left, err := filepath.Abs(a)
+	right, other := filepath.Abs(b)
+	if err != nil || other != nil || left == right || (runtime.GOOS == "windows" && strings.EqualFold(left, right)) {
+		return true
+	}
+	x, err := os.Stat(a)
+	y, other := os.Stat(b)
+	return err == nil && other == nil && os.SameFile(x, y)
+}
+
+func sqliteURI(path string) string {
 	absolute, err := filepath.Abs(path)
 	if err != nil {
 		absolute = path
@@ -123,21 +205,24 @@ func sqliteDSN(path string, readOnly bool) string {
 		urlPath = "/" + urlPath
 	}
 	uri := url.URL{Scheme: "file", Path: urlPath}
-	query := uri.Query()
+	return uri.String()
+}
+
+func sqliteDSN(path string, readOnly bool) string {
+	query := url.Values{}
 	if readOnly {
 		query.Set("mode", "ro")
 		query.Set("immutable", "1")
 	} else {
-		query.Set("_busy_timeout", "5000")
-		query.Set("_journal_mode", "wal")
-		query.Set("_synchronous", "full")
+		query.Add("_pragma", "busy_timeout(5000)")
+		query.Add("_pragma", "journal_mode(WAL)")
+		query.Add("_pragma", "synchronous(FULL)")
 	}
-	uri.RawQuery = query.Encode()
-	return uri.String()
+	return sqliteURI(path) + "?" + query.Encode()
 }
 
 // Close closes the copy's database.
-func (s *Store[R]) Close() error { return s.db.Close() }
+func (s *Store[R]) Close() error { return errors.Join(s.readers.Close(), s.db.Close()) }
 
 // Migrate prepares a new file and accepts an existing one only if this
 // layout's schema version wrote it. A file of another version, or one laid
@@ -170,6 +255,9 @@ func (s *Store[R]) Migrate(ctx context.Context) error {
 	if version != s.version {
 		return fmt.Errorf("SQLite schema version %d is unsupported; want %d", version, s.version)
 	}
+	if slices.Contains(tables, "sync_partitions") != (s.parts != nil) || slices.Contains(tables, "sync_pending") != (s.parts != nil) {
+		return errors.New("SQLite copy uses a different synchronization mode")
+	}
 	return nil
 }
 
@@ -196,6 +284,14 @@ func (s *Store[R]) initialize(ctx context.Context) error {
 		s.version,
 	); err != nil {
 		return fmt.Errorf("initialize SQLite schema: %w", err)
+	}
+	if s.parts != nil {
+		if _, err := tx.ExecContext(ctx, partitionSchema); err != nil {
+			return err
+		}
+		if err := s.parts.Init(ctx, tx); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -225,7 +321,7 @@ func (s *Store[R]) Ping(ctx context.Context) error {
 	return quickCheck(ctx, s.db)
 }
 
-func quickCheck(ctx context.Context, db *sql.DB) error {
+func quickCheck(ctx context.Context, db Queryer) error {
 	var result string
 	if err := db.QueryRowContext(ctx, `PRAGMA quick_check`).Scan(&result); err != nil {
 		return fmt.Errorf("SQLite quick_check: %w", err)
@@ -252,14 +348,18 @@ func (s *Store[R]) State(ctx context.Context) (State, error) {
 
 func (s *Store[R]) verify(ctx context.Context, q Queryer) (State, error) {
 	var (
+		version                  int
 		state                    State
 		lastSuccess, dataChanged string
 	)
 	if err := q.QueryRowContext(ctx, `
-		SELECT state_digest, row_count, last_source_success_at, data_changed_at
+		SELECT schema_version,state_digest, row_count, last_source_success_at, data_changed_at
 		FROM sync_state WHERE singleton = 1`,
-	).Scan(&state.Digest, &state.Rows, &lastSuccess, &dataChanged); err != nil {
+	).Scan(&version, &state.Digest, &state.Rows, &lastSuccess, &dataChanged); err != nil {
 		return State{}, err
+	}
+	if version != s.version {
+		return State{}, errors.New("SQLite schema version mismatch")
 	}
 	var err error
 	if lastSuccess != "" {
@@ -272,11 +372,14 @@ func (s *Store[R]) verify(ctx context.Context, q Queryer) (State, error) {
 			return State{}, fmt.Errorf("parse data changed time: %w", err)
 		}
 	}
+	state.HasData = state.Digest != ""
+	if s.parts != nil {
+		return state, s.verifyPartitions(ctx, q, state)
+	}
 	rows, err := s.layout.Load(ctx, q)
 	if err != nil {
 		return State{}, err
 	}
-	state.HasData = state.Digest != ""
 	if !state.HasData {
 		if len(rows) != 0 || state.Rows != 0 {
 			return State{}, errors.New("SQLite holds rows but no digest")
@@ -324,7 +427,12 @@ func (s *Store[R]) digest(rows []R) (string, error) {
 // synchronized state. Before the first synchronization it fails with
 // ErrNoData.
 func (s *Store[R]) Read(ctx context.Context, read func(Queryer) error) error {
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	return s.ReadVersion(ctx, func(q Queryer, _ string) error { return read(q) })
+}
+
+// ReadVersion gives read the content digest from the same transaction as its rows.
+func (s *Store[R]) ReadVersion(ctx context.Context, read func(Queryer, string) error) error {
+	tx, err := s.readers.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return err
 	}
@@ -341,7 +449,7 @@ func (s *Store[R]) Read(ctx context.Context, read func(Queryer) error) error {
 	if digest == "" {
 		return ErrNoData
 	}
-	if err := read(tx); err != nil {
+	if err := read(tx, digest); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -353,6 +461,16 @@ func (s *Store[R]) Read(ctx context.Context, read func(Queryer) error) error {
 // rows with one key, are refused before anything is written: an empty or
 // ambiguous source must never replace what is served.
 func (s *Store[R]) Synchronize(ctx context.Context, rows []R, sourceSuccessAt time.Time) (SyncResult, error) {
+	if sourceSuccessAt.IsZero() {
+		return SyncResult{}, errors.New("source timestamp required")
+	}
+	if s.parts != nil {
+		return SyncResult{}, errors.New("partitioned copy requires SynchronizePartitions")
+	}
+	if !s.writer.TryLock() {
+		return SyncResult{}, ErrSyncInProgress
+	}
+	defer s.writer.Unlock()
 	if len(rows) == 0 {
 		return SyncResult{}, errors.New("the source returned no rows; refusing to clear the local copy")
 	}
@@ -414,18 +532,29 @@ func (s *Store[R]) Synchronize(ctx context.Context, rows []R, sourceSuccessAt ti
 	}
 	committed = true
 
-	result := SyncResult{Changed: changed, Rows: len(sorted)}
+	return s.backedUp(ctx, digest, changed, len(sorted)), nil
+}
+
+func (s *Store[R]) backedUp(ctx context.Context, digest string, changed bool, rows int) SyncResult {
+	result := SyncResult{Changed: changed, Rows: rows}
+	if err := s.backupReady(s.backupPath); err != nil {
+		result.BackupError = err
+		return result
+	}
 	stale := changed
 	if !changed {
 		matches, err := s.backupMatches(ctx, s.backupPath, digest)
 		stale = err != nil || !matches
 	}
 	if stale {
+		if s.parts != nil && changed && s.advanceBackup(ctx, digest) == nil {
+			return result
+		}
 		if err := s.createBackup(ctx, digest); err != nil {
 			result.BackupError = fmt.Errorf("create SQLite last-good backup: %w", err)
 		}
 	}
-	return result, nil
+	return result
 }
 
 // CheckBackup tells whether the last-good backup holds the copy whose digest
@@ -441,7 +570,28 @@ func (s *Store[R]) CheckBackup(ctx context.Context, digest string) error {
 	return nil
 }
 
+// Never read immutable pages or replace a file while SQLite could still
+// replay a journal against it. Recovery needs the whole file set.
+func (s *Store[R]) backupReady(path string) error {
+	p, err := canonicalPath(path)
+	if err != nil {
+		return err
+	}
+	if p != path || overlapsSQLite(s.path, p) {
+		return errors.New("unsafe SQLite backup path")
+	}
+	for _, suffix := range sidecars {
+		if _, err := os.Lstat(p + suffix); !errors.Is(err, os.ErrNotExist) {
+			return errors.New("SQLite backup has outstanding sidecar files")
+		}
+	}
+	return nil
+}
+
 func (s *Store[R]) backupMatches(ctx context.Context, path, digest string) (bool, error) {
+	if err := s.backupReady(path); err != nil {
+		return false, err
+	}
 	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	} else if err != nil {
@@ -465,8 +615,13 @@ func (s *Store[R]) backupMatches(ctx context.Context, path, digest string) (bool
 // createBackup copies the database online into a temporary file, checks the
 // copy's rows against digest, and only then renames it over the backup.
 func (s *Store[R]) createBackup(ctx context.Context, digest string) error {
-	tempPath := s.backupPath + ".tmp"
-	if err := os.Remove(tempPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+	f, err := os.CreateTemp(filepath.Dir(s.backupPath), ".replica-*.tmp")
+	if err != nil {
+		return err
+	}
+	tempPath := f.Name()
+	defer func() { _ = os.Remove(tempPath) }()
+	if err := f.Close(); err != nil {
 		return err
 	}
 	conn, err := s.db.Conn(ctx)
@@ -483,9 +638,16 @@ func (s *Store[R]) createBackup(ctx context.Context, digest string) error {
 		if err != nil {
 			return err
 		}
-		if _, err := backup.Step(-1); err != nil {
-			_ = backup.Finish()
-			return err
+		for more := true; more; {
+			if err := ctx.Err(); err != nil {
+				_ = backup.Finish()
+				return err
+			}
+			more, err = backup.Step(256)
+			if err != nil {
+				_ = backup.Finish()
+				return err
+			}
 		}
 		destination, err := backup.Commit()
 		if err != nil {
@@ -494,32 +656,19 @@ func (s *Store[R]) createBackup(ctx context.Context, digest string) error {
 		return closeDriverConn(destination)
 	})
 	if err != nil {
-		_ = os.Remove(tempPath)
-		return err
-	}
-	if err := os.Chmod(tempPath, 0o600); err != nil {
-		_ = os.Remove(tempPath)
 		return err
 	}
 	matches, err := s.backupMatches(ctx, tempPath, digest)
 	if err != nil || !matches {
-		_ = os.Remove(tempPath)
 		if err != nil {
 			return fmt.Errorf("validate temporary backup: %w", err)
 		}
 		return errors.New("temporary backup digest does not match current state")
 	}
-	if runtime.GOOS == "windows" {
-		if err := os.Remove(s.backupPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			_ = os.Remove(tempPath)
-			return err
-		}
-	}
-	if err := os.Rename(tempPath, s.backupPath); err != nil {
-		_ = os.Remove(tempPath)
+	if err := s.backupReady(s.backupPath); err != nil {
 		return err
 	}
-	return nil
+	return os.Rename(tempPath, s.backupPath)
 }
 
 func closeDriverConn(conn driver.Conn) error {
