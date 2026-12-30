@@ -52,6 +52,9 @@ type Spec struct {
 	DefaultServiceURL string
 	Tool              string // the one tool's name
 	Narrow            string // how to ask for less, when an answer is too large
+	// ObjectRows opts into an application-defined JSON object instead of
+	// a bare array. Validate the shape and report its row count for smoke.
+	ObjectRows func(json.RawMessage) (int, error)
 	// Register adds Tool to server, answering through client.
 	Register func(server *mcp.Server, client *Client) error
 	// Smoke is what `smoke` calls the deployed tool with, today being the
@@ -121,11 +124,12 @@ func (a Spec) Handler(config Config) (http.Handler, error) {
 		return nil, err
 	}
 	client := &Client{
-		noun:    a.Noun,
-		narrow:  a.Narrow,
-		baseURL: config.ServiceURL,
-		http:    &http.Client{Timeout: config.RequestTimeout},
-		timeout: config.RequestTimeout,
+		objectRows: a.ObjectRows,
+		noun:       a.Noun,
+		narrow:     a.Narrow,
+		baseURL:    config.ServiceURL,
+		http:       &http.Client{Timeout: config.RequestTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		timeout:    config.RequestTimeout,
 	}
 	server := mcp.NewServer(&mcp.Implementation{Name: a.Name, Version: buildinfo.Version}, &mcp.ServerOptions{
 		// Only what is true: one fixed tool, so no listChanged; no log
@@ -255,6 +259,7 @@ func (a Spec) health(w http.ResponseWriter, r *http.Request, client *Client) {
 // Client reads the service's public routes with GET only: it holds no
 // administrator token and has no way to change anything.
 type Client struct {
+	objectRows   func(json.RawMessage) (int, error)
 	noun, narrow string
 	baseURL      string
 	http         *http.Client
@@ -303,7 +308,7 @@ func (c *Client) Call(ctx context.Context, path string, query url.Values) *mcp.C
 	case errors.Is(err, context.DeadlineExceeded):
 		return ToolError(problem.New(problem.UpstreamTimeout, "the "+c.noun+" service did not answer in time"))
 	case err != nil:
-		return ToolError(problem.New(problem.UpstreamError, err.Error()))
+		return ToolError(problem.New(problem.UpstreamError, c.noun+" service request failed"))
 	case status < http.StatusOK || status >= http.StatusMultipleChoices:
 		if answer, ok := problem.Parse(body); ok {
 			return ToolError(answer)
@@ -311,17 +316,19 @@ func (c *Client) Call(ctx context.Context, path string, query url.Values) *mcp.C
 		return ToolError(
 			problem.New(
 				problem.UpstreamError,
-				fmt.Sprintf("%s service returned HTTP %d: %s", c.noun, status, summarize(body)),
+				fmt.Sprintf("%s service returned HTTP %d", c.noun, status),
 			),
 		)
 	default: // 2xx: the body is checked below
 	}
-	var rows []json.RawMessage
-	if json.Unmarshal(body, &rows) != nil || rows == nil {
+	if !validAnswer(body, c.objectRows, false) {
+		if c.objectRows != nil {
+			return ToolError(problem.New(problem.UpstreamError, "invalid "+c.noun+" response object"))
+		}
 		return ToolError(
 			problem.New(
 				problem.UpstreamError,
-				"decode "+c.noun+" service response: want an array of rows: "+summarize(body),
+				"decode "+c.noun+" service response: want an array of rows",
 			),
 		)
 	}
@@ -345,13 +352,17 @@ func (c *Client) Call(ctx context.Context, path string, query url.Values) *mcp.C
 	return result
 }
 
-func summarize(body []byte) string {
-	const maxErrorBytes = 512
-	text := strings.TrimSpace(string(bytes.ToValidUTF8(body, nil)))
-	if len(text) > maxErrorBytes {
-		return text[:maxErrorBytes] + "..."
+func validAnswer(body []byte, objectRows func(json.RawMessage) (int, error), nonempty bool) bool {
+	if objectRows != nil {
+		body = bytes.TrimSpace(body)
+		if len(body) == 0 || body[0] != '{' || !json.Valid(body) {
+			return false
+		}
+		n, err := objectRows(body)
+		return err == nil && n >= 0 && (!nonempty || n > 0)
 	}
-	return text
+	var rows []json.RawMessage
+	return json.Unmarshal(body, &rows) == nil && rows != nil && (!nonempty || len(rows) > 0)
 }
 
 // ToolError is a tool execution error (MCP tools, Error Handling) whose
@@ -518,9 +529,8 @@ func (a Spec) smoke(args []string) error {
 		return err
 	}
 	text, isError := good.text, good.isError
-	var rows []json.RawMessage
-	if isError || json.Unmarshal([]byte(text), &rows) != nil || len(rows) == 0 {
-		return fmt.Errorf("MCP tool %s %v answered %s, want a non-empty array of rows", a.Tool, test.Good, text)
+	if isError || !validAnswer([]byte(text), a.ObjectRows, true) {
+		return fmt.Errorf("MCP tool %s: expected a valid non-empty answer", a.Tool)
 	}
 	bad, err := callText(ctx, session, &mcp.CallToolParams{Name: a.Tool, Arguments: test.Bad})
 	if err != nil {
@@ -528,7 +538,7 @@ func (a Spec) smoke(args []string) error {
 	}
 	text, isError = bad.text, bad.isError
 	if answer, ok := problem.Parse([]byte(text)); !isError || !ok || answer.Code != test.BadCode {
-		return fmt.Errorf("MCP tool %s %v answered %s, want %s", a.Tool, test.Bad, text, test.BadCode)
+		return fmt.Errorf("MCP tool %s: expected error code %s", a.Tool, test.BadCode)
 	}
 	return nil
 }

@@ -103,9 +103,13 @@ func (f *fakeItems) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		problem.Write(w, r, problem.NotFound(problem.ExchangeNotFound, "name", []string{"missing"}, []string{"a"}))
 	case "html":
 		w.WriteHeader(http.StatusBadGateway)
-		_, _ = w.Write([]byte("<html>bad gateway \xff</html>"))
+		_, _ = w.Write([]byte("internal diagnostics"))
+	case "redirect":
+		http.Redirect(w, r, "/v1/api/items?name=a", http.StatusFound)
 	case "object":
 		_, _ = w.Write([]byte(`{"not":"an array"}`))
+	case "envelope":
+		_, _ = w.Write([]byte(`{"items":[1],"more":false}`))
 	case "slow":
 		time.Sleep(2 * time.Second)
 	case "huge":
@@ -191,12 +195,13 @@ func TestToolCallsRelayTheServiceAnswer(t *testing.T) {
 		code   problem.Code
 		detail string
 	}{
-		"missing": {problem.ExchangeNotFound, "name not found: missing; available: a"},
-		"html":    {problem.UpstreamError, "item service returned HTTP 502: <html>bad gateway </html>"},
-		"object":  {problem.UpstreamError, `decode item service response: want an array of rows: {"not":"an array"}`},
-		"slow":    {problem.UpstreamTimeout, "the item service did not answer in time"},
-		"huge":    {problem.ResponseTooLarge, fmt.Sprintf("item service response exceeds %d bytes; ask for fewer items", adapter.MaxResponseBytes)},
-		"large":   {problem.ResponseTooLarge, fmt.Sprintf("MCP tool response exceeds %d bytes; ask for fewer items", adapter.MaxResponseBytes)},
+		"missing":  {problem.ExchangeNotFound, "name not found: missing; available: a"},
+		"html":     {problem.UpstreamError, "item service returned HTTP 502"},
+		"redirect": {problem.UpstreamError, "item service returned HTTP 302"},
+		"object":   {problem.UpstreamError, "decode item service response: want an array of rows"},
+		"slow":     {problem.UpstreamTimeout, "the item service did not answer in time"},
+		"huge":     {problem.ResponseTooLarge, fmt.Sprintf("item service response exceeds %d bytes; ask for fewer items", adapter.MaxResponseBytes)},
+		"large":    {problem.ResponseTooLarge, fmt.Sprintf("MCP tool response exceeds %d bytes; ask for fewer items", adapter.MaxResponseBytes)},
 	} {
 		if _, refusal := call(name); refusal == nil || refusal.Code != want.code || refusal.Detail != want.detail {
 			t.Fatalf("%s = %+v, want %s %q", name, refusal, want.code, want.detail)
@@ -425,5 +430,34 @@ func TestSmokePassesOnlyAgainstAWorkingAdapter(t *testing.T) {
 	}
 	if err := smoke(wrongRefusal, &fakeItems{}); err == nil {
 		t.Fatal("smoke passed with the wrong refusal")
+	}
+}
+
+func TestOptionalObjectContract(t *testing.T) {
+	spec := testAdapter("get_items")
+	spec.ObjectRows = func(body json.RawMessage) (int, error) {
+		var data struct {
+			Items []int `json:"items"`
+		}
+		if json.Unmarshal(body, &data) != nil || data.Items == nil {
+			return 0, fmt.Errorf("missing items")
+		}
+		return len(data.Items), nil
+	}
+	spec.Smoke = func(string) adapter.SmokeTest {
+		return adapter.SmokeTest{
+			Good: map[string]any{"name": "envelope"}, Bad: map[string]any{"name": "missing"}, BadCode: problem.ExchangeNotFound,
+		}
+	}
+	server := startAdapter(t, spec, &fakeItems{}, adapter.Config{})
+	if err := spec.Run([]string{"smoke", "-url", server.URL + "/mcp", "-timeout", "10s"}); err != nil {
+		t.Fatal(err)
+	}
+	s := session(t, server)
+	for _, name := range []string{"a", "object", "envelope"} {
+		result, err := s.CallTool(t.Context(), &mcp.CallToolParams{Name: "get_items", Arguments: map[string]any{"name": name}})
+		if err != nil || result.IsError != (name != "envelope") {
+			t.Fatalf("%s: %v, %v", name, result, err)
+		}
 	}
 }

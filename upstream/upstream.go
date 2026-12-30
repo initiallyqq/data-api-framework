@@ -100,6 +100,12 @@ type Query struct {
 // Select runs q and decodes every row into T with encoding/json. A failure
 // fails the whole read, never a part of it.
 func Select[T any](ctx context.Context, s *Session, q Query) ([]T, error) {
+	return selectRows[T](ctx, s, q, func(t *model.Table, i int) ([]byte, error) {
+		return []byte(t.GetRowJSON(i)), nil
+	})
+}
+
+func selectRows[T any](ctx context.Context, s *Session, q Query, encode func(*model.Table, int) ([]byte, error)) ([]T, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -121,8 +127,15 @@ func Select[T any](ctx context.Context, s *Session, q Query) ([]T, error) {
 	}
 	rows := make([]T, 0, queried.Rows())
 	for index := 0; index < queried.Rows(); index++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		var row T
-		if err := json.Unmarshal([]byte(queried.GetRowJSON(index)), &row); err != nil {
+		data, err := encode(queried, index)
+		if err != nil {
+			return nil, fmt.Errorf("encode %s row %d: %w", table, index, err)
+		}
+		if err := json.Unmarshal(data, &row); err != nil {
 			return nil, fmt.Errorf("decode %s row %d: %w", table, index, err)
 		}
 		rows = append(rows, row)

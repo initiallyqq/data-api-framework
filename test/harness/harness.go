@@ -63,10 +63,10 @@ func ScratchDatabase(t *testing.T, prefix, partitioning string) *DolphinDB {
 		}
 	}
 	t.Cleanup(func() { client.Close() })
-	suffix := make([]byte, 4)
+	suffix := make([]byte, 16)
 	_, _ = rand.Read(suffix)
 	d := &DolphinDB{t: t, Address: address, Database: "dfs://" + prefix + hex.EncodeToString(suffix), client: client}
-	d.Run(fmt.Sprintf("database(%q, %s)", d.Database, partitioning))
+	d.Run(fmt.Sprintf("if (existsDatabase(%q)) throw \"scratch database already exists\"\ndatabase(%q, %s)", d.Database, d.Database, partitioning))
 	t.Cleanup(func() { d.Run(fmt.Sprintf("if (existsDatabase(%q)) dropDatabase(%q)", d.Database, d.Database)) })
 	return d
 }
