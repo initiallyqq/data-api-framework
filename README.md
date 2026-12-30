@@ -28,7 +28,7 @@ data-api 的数据服务共用的 Go 模块：把上游 DolphinDB 表同步成�
 
 data-api 下的数据服务形状相同：一组上游 DolphinDB 表变成一份本地 SQLite 副本，副本对外是一个只读 HTTP 查询，同一个查询再包成一个 MCP 工具。交易日历（`trade-calendar-service`）与代码映射（`code-mapping-service`）两个服务因此共用这个模块；各服务仓库只写自己的数据形状——行类型、副本里的表、DolphinDB 查询、HTTP 端点的语义、MCP 工具的参数。
 
-其余行为由模块统一提供：按间隔把上游整表取回、在一个事务里整体替换副本、校验并备份副本、把同步状态与数据新鲜度做成健康响应、把失败写成 RFC 9457 错误体、按 MCP 协议版本组织工具结果。
+框架提供全量和分区两种同步方式，负责事务发布、校验、备份、健康检查、RFC 9457 错误响应和 MCP 结果转发。详见[分区接入与恢复](docs/partitioned.md)和[工程检查](docs/engineering.md)。
 
 ## 安装
 
@@ -292,6 +292,9 @@ HTTP 端点的公共部分：参数的声明与检查、启动与关闭、健康
 | `Store.Ping` | `Ping` 加 `PRAGMA quick_check`，检查过不了就是错 |
 | `Store.State` | 当前状态，按行重算摘要核对 |
 | `Store.Read` | 只读事务里读一次；还没有数据时返回 `ErrNoData` |
+| `Store.ReadVersion` | 同一次读事务中取得数据和已发布版本摘要 |
+| `OpenPartitioned` | 按 `PartitionLayout` 打开独立的分区副本 |
+| `Store.SynchronizePartitions` | 按完整清单暂存变化分区，一次发布并校验备份 |
 | `Store.Synchronize` | 用一次取回的行替换副本，并在需要时做备份 |
 | `Store.CheckBackup` | 备份是否与给定摘要一致 |
 | `Store.Close` | 关闭 |
@@ -317,10 +320,8 @@ HTTP 端点的公共部分：参数的声明与检查、启动与关闭、健康
 
 - 启动时先同步一次。副本里已有数据时，首次同步失败只打日志、继续用现有副本服务；副本为空时失败就退出。
 - 成功后等 `syncInterval`，失败后等 `syncRetryInterval`，再试下一次。
-- 一次同步是整表替换：`Layout.Replace` 写完后内容才对外可见，读者看到的是完整的旧内容或完整的新内容。
-- 上游返回空行、或同一 `Key` 出现两次，都拒绝，副本保持原样。
-- 内容没变时只更新上次成功同步时间，不重写副本、不做备份。
-- 备份在内容变化或备份与摘要不一致时才做：先写 `<BackupPath>.tmp`，校验摘要后再改名。
+- 全量模式用 `Layout.Replace` 整体替换，拒绝空数据和重复键。分区模式用 `PartitionLayout.ReplacePartition` 更新变化的分区。两种模式均在一个事务内发布。
+- 内容未变时更新上次成功时间并核对备份。分区副本优先在独立备份文件上用事务更新变化分区。首次备份或需要重建时写入临时文件，校验后再替换。
 
 日志行：
 
@@ -355,7 +356,7 @@ initial synchronization failed; serving existing SQLite state: <err>
 
 | 名字 | 说明 |
 | --- | --- |
-| `Spec` | 服务的形状：`Name`、`Noun`、`DefaultListenAddr`、`Open`、`Fetch`、`Register` |
+| `Spec` | 服务名、监听地址、`Open` 和 `Register`。全量模式指定 `Fetch`，分区模式指定 `Partitions`，二选一 |
 | `Spec.Handler` | 由配置与副本造出 `http.Handler` |
 | `Spec.Main` | 二进制的入口：`healthcheck` 子命令、`--config`、启动与信号处理 |
 | `Config` | 上面那张表的配置 |
@@ -423,6 +424,7 @@ initial synchronization failed; serving existing SQLite state: <err>
 | `Config` | `ListenAddr`、`ServiceURL`、`RequestTimeout`、`AllowedOrigins` |
 | `Client` | 转发给服务的客户端 |
 | `Client.Call` | 一次 GET，结果或错误体转成 `mcp.CallToolResult` |
+| `Spec.ObjectRows` | 可选的 JSON 对象校验器，返回行数供 smoke 检查。默认继续要求数组 |
 | `ToolError` | 把一份错误体做成 `isError` 的工具结果 |
 | `InputSchema` | 由参数表与每个参数的 schema 生成工具的 `InputSchema`；有参数缺 schema 就启动失败 |
 | `OneOrMany` | 接受一个字符串或字符串数组的参数类型 |
@@ -456,7 +458,7 @@ MCP 协议版本：
 | `--timeout` | 30s | 一个工具调用的超时 |
 | `--allowed-origins` | 空 | 逗号分隔的 Origin 白名单 |
 
-`healthcheck` 探本机 `/healthz`；`smoke` 连 `/mcp`，建一次 MCP 会话，确认工具列表正好是那一个工具、`Good` 调用返回非空数组、`Bad` 调用是工具错误且码为 `BadCode`，其中的日期取北京时间的今天。
+`healthcheck` 探测本机 `/healthz`。`smoke` 建立 MCP 会话，确认工具列表、正常调用至少一行、错误调用返回 `BadCode`。日期取北京时间的今天。
 
 ### buildinfo
 
@@ -495,24 +497,20 @@ MCP 协议版本：
 ## 测试
 
 ```sh
-gofmt -l .
-go vet ./...
-go test ./...
+bash tools/ci/check.sh fast
+bash tools/ci/check.sh modules
+bash tools/ci/check.sh lint
 ```
 
-`go test ./...` 含用真实 DolphinDB 的端到端测试，需要一个可连的实例：
+全量场景会创建、写入并清理 SQLite 临时副本和随机 DolphinDB 库。仅在获准的独立测试实例上运行。
 
 ```sh
 docker run -d -p 127.0.0.1:18848:8848 registry.cn-hangzhou.aliyuncs.com/dolphindbit/dolphindb:v2.00.12.11
 export DATA_API_E2E_DOLPHINDB_ADDRESS=127.0.0.1:18848
+bash tools/ci/check.sh scenarios
 ```
 
-没设 `DATA_API_E2E_DOLPHINDB_ADDRESS` 时，需要它的测试跳过。CI 在 `.github/workflows/test.yml` 里起同一个 DolphinDB 镜像作为服务容器，跑：
-
-- `gofmt -l .` 必须为空；
-- `go vet ./...`；
-- `go test ./...`；
-- `golangci-lint`（版本 v2.15.0，配置在 `.golangci.yml`）：启用 `errcheck`、`govet`、`ineffassign`、`staticcheck`、`unconvert`、`unused`，格式检查用 `gofmt` 与 `goimports`。
+缺少测试地址时完整场景检查失败。CI 使用同版本独立服务，必跑清单和覆盖率说明见[工程检查](docs/engineering.md)。
 
 ## 发布
 

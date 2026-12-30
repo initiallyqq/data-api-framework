@@ -1,0 +1,13 @@
+{
+  ".": [],
+  "adapter": ["buildinfo", "endpoint", "problem", "timezone"],
+  "buildinfo": [],
+  "endpoint": ["problem"],
+  "problem": [],
+  "replica": [],
+  "service": ["endpoint", "problem", "replica", "upstream"],
+  "timezone": [],
+  "upstream": ["timezone"],
+  "test/harness": [],
+  "tools/ci/audit": []
+}

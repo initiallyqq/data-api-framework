@@ -4,9 +4,16 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
+env:
+  GOWORK: "off"
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     # A real DolphinDB for the tests that log in to one (test/upstream).
     services:
       dolphindb:
@@ -20,12 +27,29 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - run: test -z "$(gofmt -l .)"
-      - run: go vet ./...
-      - run: go test ./...
+      - run: bash tools/ci/check.sh fast
+      - run: bash tools/ci/check.sh scenarios
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: quality-${{ github.sha }}-${{ github.run_attempt }}
+          path: build/quality/
+          if-no-files-found: error
+          retention-days: 7
+
+  modules:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: bash tools/ci/check.sh modules
 
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
