@@ -17,6 +17,7 @@ github.com/initiallyqq/data-api-framework/test/replica/TestPartitionCorruptionAn
 github.com/initiallyqq/data-api-framework/test/replica/TestPartitionKeyContinuity
 github.com/initiallyqq/data-api-framework/test/replica/TestPartitionResumeAndIncrementalPublish
 github.com/initiallyqq/data-api-framework/test/replica/TestPartitionRollbackAndGuardrails
+github.com/initiallyqq/data-api-framework/test/replica/TestPartitionWindow
 github.com/initiallyqq/data-api-framework/test/replica/TestReadOnlyReplicaAndBackupIsolation
 github.com/initiallyqq/data-api-framework/test/replica/TestReadersSeeOneCompleteCopyDuringAReplacement
 github.com/initiallyqq/data-api-framework/test/replica/TestSyncRecordsWhatHappenedForTheHealthEndpoints

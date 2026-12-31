@@ -371,3 +371,53 @@ func TestPartitionCorruptionAndIsolation(t *testing.T) {
 		t.Fatal("accepted damaged copy")
 	}
 }
+
+func TestPartitionWindow(t *testing.T) {
+	ctx := t.Context()
+	s := partitionStore(t, t.TempDir(), &blocks{})
+	refresh := func(src *source, ids ...string) (replica.SyncResult, error) {
+		return s.SynchronizePartitionWindow(ctx, src, time.Now(), ids)
+	}
+	if _, err := refresh(sample(), "a"); !errors.Is(err, replica.ErrNoData) {
+		t.Fatal(err)
+	}
+	if _, err := s.SynchronizePartitions(ctx, sample(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	before := mustState(t, s)
+	for _, ids := range [][]string{nil, {""}, {"a", "a"}, {"a"}, {"a", "b", "c"}} {
+		src := sample()
+		if len(ids) == 3 {
+			src.plan = src.plan[:2]
+		}
+		if _, err := refresh(src, ids...); err == nil || mustState(t, s) != before {
+			t.Fatal("invalid window accepted", ids)
+		}
+	}
+	empty := &source{}
+	if result, err := refresh(empty, "future"); err != nil || result.Changed || result.Rows != 3 {
+		t.Fatal(result, err)
+	}
+	newer := sample()
+	newer.plan = newer.plan[1:2]
+	newer.plan[0].Revision = ""
+	newer.data["b"][0].Value = "new"
+	result, err := refresh(newer, "b", "future")
+	if err != nil || !result.Changed || result.Rows != 3 || !slices.Equal(newer.reads, []string{"b"}) {
+		t.Fatal(result, err, newer.reads)
+	}
+	after := mustState(t, s)
+	if after.Digest == before.Digest || after.Rows != 3 {
+		t.Fatal(after)
+	}
+	if _, err := refresh(empty, "b"); err == nil || mustState(t, s) != after {
+		t.Fatal("published partition disappeared")
+	}
+	newer.data["b"][0].Name = "changed-key"
+	if _, err := refresh(newer, "b"); err == nil || mustState(t, s) != after {
+		t.Fatal("published key disappeared")
+	}
+	if result, err := s.SynchronizePartitions(ctx, sample(), time.Now()); err != nil || !result.Changed || mustState(t, s).Digest != before.Digest {
+		t.Fatal("full refresh after window", result, err)
+	}
+}

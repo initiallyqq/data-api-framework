@@ -139,7 +139,7 @@ func (s *Store[R]) verifyBlock(ctx context.Context, q Queryer, e entry) error {
 	return nil
 }
 
-func (s *Store[R]) verifyPartitions(ctx context.Context, q Queryer, state State) error {
+func (s *Store[R]) verifyPartitions(ctx context.Context, q Queryer, state State, window map[string]bool) error {
 	parts, err := entries(ctx, q)
 	if err != nil {
 		return err
@@ -159,6 +159,9 @@ func (s *Store[R]) verifyPartitions(ctx context.Context, q Queryer, state State)
 		return errors.New("partition row count mismatch")
 	}
 	for _, e := range parts {
+		if window != nil && !window[e.ID] {
+			continue
+		}
 		if err := s.verifyBlock(ctx, q, e); err != nil {
 			return err
 		}
@@ -166,17 +169,20 @@ func (s *Store[R]) verifyPartitions(ctx context.Context, q Queryer, state State)
 	return nil
 }
 
-func manifest[R any](ctx context.Context, src PartitionSource[R]) ([]Partition, error) {
+func manifest[R any](ctx context.Context, src PartitionSource[R], window map[string]bool) ([]Partition, error) {
 	parts, err := src.Manifest(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("read source manifest: %w", err)
 	}
-	if len(parts) == 0 {
+	if len(parts) == 0 && window == nil {
 		return nil, errors.New("empty partition manifest")
 	}
 	parts = slices.Clone(parts)
 	slices.SortFunc(parts, func(a, b Partition) int { return strings.Compare(a.ID, b.ID) })
 	for i, p := range parts {
+		if window != nil && !window[p.ID] {
+			return nil, errors.New("unexpected partition outside window")
+		}
 		if strings.TrimSpace(p.ID) == "" || !utf8.ValidString(p.ID) || !utf8.ValidString(p.Revision) ||
 			p.Rows < 0 || (i > 0 && p.ID == parts[i-1].ID) {
 			return nil, errors.New("invalid or duplicate partition")
@@ -189,6 +195,49 @@ func manifest[R any](ctx context.Context, src PartitionSource[R]) ([]Partition, 
 // manifest in one transaction. It refuses disappearance or shrinkage. The
 // caller closes src. One service owns the writable file.
 func (s *Store[R]) SynchronizePartitions(ctx context.Context, src PartitionSource[R], at time.Time) (SyncResult, error) {
+	return s.synchronize(ctx, src, at, nil)
+}
+
+// SynchronizePartitionWindow refreshes only the listed IDs in an existing
+// publication. The source must enumerate all populated blocks in that window.
+// A missing previously published block fails the entire refresh. Empty periods
+// with no prior data are allowed. Outside the window we retain the old entries
+// and check the total row count and manifest, without re-reading their rows.
+// Use State for an exhaustive integrity check.
+func (s *Store[R]) SynchronizePartitionWindow(ctx context.Context, src PartitionSource[R], at time.Time, ids []string) (SyncResult, error) {
+	if len(ids) == 0 {
+		return SyncResult{}, errors.New("empty partition window")
+	}
+	window := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if strings.TrimSpace(id) == "" || !utf8.ValidString(id) || window[id] {
+			return SyncResult{}, errors.New("invalid or duplicate window id")
+		}
+		window[id] = true
+	}
+	return s.synchronize(ctx, src, at, window)
+}
+
+func (s *Store[R]) validateWindow(ctx context.Context, window map[string]bool) error {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	state, err := s.metadata(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if !state.HasData {
+		return ErrNoData
+	}
+	if err := s.verifyPartitions(ctx, tx, state, window); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store[R]) synchronize(ctx context.Context, src PartitionSource[R], at time.Time, window map[string]bool) (SyncResult, error) {
 	if s.parts == nil || src == nil || at.IsZero() {
 		return SyncResult{}, errors.New("partitioned store, source and timestamp required")
 	}
@@ -196,6 +245,11 @@ func (s *Store[R]) SynchronizePartitions(ctx context.Context, src PartitionSourc
 		return SyncResult{}, ErrSyncInProgress
 	}
 	defer s.writer.Unlock()
+	if window != nil {
+		if err := s.validateWindow(ctx, window); err != nil {
+			return SyncResult{}, err
+		}
+	}
 	before, err := entries(ctx, s.db)
 	if err != nil {
 		return SyncResult{}, err
@@ -204,15 +258,19 @@ func (s *Store[R]) SynchronizePartitions(ctx context.Context, src PartitionSourc
 	if err != nil {
 		return SyncResult{}, err
 	}
-	plan, err := manifest(ctx, src)
+	plan, err := manifest(ctx, src, window)
 	if err != nil {
 		return SyncResult{}, err
 	}
 	previous := make(map[string]entry, len(before))
+	next := make([]entry, 0, len(plan)+len(before))
 	for _, old := range before {
+		if window != nil && !window[old.ID] {
+			next = append(next, old)
+			continue
+		}
 		previous[old.ID] = old
 	}
-	next := make([]entry, 0, len(plan))
 	for _, p := range plan {
 		old, ok := previous[p.ID]
 		delete(previous, p.ID)
@@ -238,12 +296,15 @@ func (s *Store[R]) SynchronizePartitions(ctx context.Context, src PartitionSourc
 		}
 		next[i].Digest = digest
 	}
-	after, err := manifest(ctx, src)
+	after, err := manifest(ctx, src, window)
 	if err != nil {
 		return SyncResult{}, err
 	}
 	if !slices.Equal(plan, after) {
 		return SyncResult{}, errors.New("source manifest changed during synchronization")
+	}
+	if window != nil {
+		slices.SortFunc(next, func(a, b entry) int { return strings.Compare(a.ID, b.ID) })
 	}
 	digest, count, err := manifestDigest(s.version, next)
 	if err != nil {

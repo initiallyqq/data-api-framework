@@ -355,7 +355,7 @@ func (s *Store[R]) State(ctx context.Context) (State, error) {
 	return state, tx.Commit()
 }
 
-func (s *Store[R]) verify(ctx context.Context, q Queryer) (State, error) {
+func (s *Store[R]) metadata(ctx context.Context, q Queryer) (State, error) {
 	var (
 		version                  int
 		state                    State
@@ -382,8 +382,16 @@ func (s *Store[R]) verify(ctx context.Context, q Queryer) (State, error) {
 		}
 	}
 	state.HasData = state.Digest != ""
+	return state, nil
+}
+
+func (s *Store[R]) verify(ctx context.Context, q Queryer) (State, error) {
+	state, err := s.metadata(ctx, q)
+	if err != nil {
+		return State{}, err
+	}
 	if s.parts != nil {
-		return state, s.verifyPartitions(ctx, q, state)
+		return state, s.verifyPartitions(ctx, q, state, nil)
 	}
 	rows, err := s.layout.Load(ctx, q)
 	if err != nil {

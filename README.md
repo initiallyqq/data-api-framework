@@ -294,6 +294,7 @@ HTTP 端点的公共部分：参数的声明与检查、启动与关闭、健康
 | `Store.Read` | 只读事务里读一次；还没有数据时返回 `ErrNoData` |
 | `Store.ReadVersion` | 同一次读事务中取得数据和已发布版本摘要 |
 | `OpenPartitioned` | 按 `PartitionLayout` 打开独立的分区副本 |
+| `Store.SynchronizePartitionWindow` | 刷新指定分区，保留其余已发布分区，仅适用于已有副本 |
 | `Store.SynchronizePartitions` | 按完整清单暂存变化分区，一次发布并校验备份 |
 | `Store.Synchronize` | 用一次取回的行替换副本，并在需要时做备份 |
 | `Store.CheckBackup` | 配置备份时检查其摘要，单库模式直接返回成功 |
